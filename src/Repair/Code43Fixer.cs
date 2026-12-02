@@ -38,6 +38,7 @@ namespace GpuToggle
             log("Step 1: restarting the device...");
             foreach (var g in broken)
             {
+                Nvml.Reset();
                 code = Shell.Run("pnputil.exe", "/restart-device " + Q(g.InstanceId), out output);
                 if (!Shell.Ok(code))
                 {
@@ -78,6 +79,7 @@ namespace GpuToggle
                         string err = ApplyEgpuFix(g.InstanceId, out key);
                         log("  " + (err == null ? "set " : "FAILED  ") + g.Name + (err == null ? ": HKLM" + Txt.BS + key : ": " + err));
                         if (err != null) continue;
+                        Nvml.Reset();
                         code = Shell.Run("pnputil.exe", "/restart-device " + Q(g.InstanceId), out output);
                         if (!Shell.Ok(code))
                         {

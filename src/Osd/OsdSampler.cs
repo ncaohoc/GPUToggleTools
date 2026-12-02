@@ -1,5 +1,6 @@
-// Background sampler of the OSD: reads all sensors 10 times a second and publishes a snapshot
-// every 0.5 s for the game in front.
+// Background sampler of the OSD: runs every 100 ms and publishes a snapshot every 0.5 s for the game
+// in front. The calls that reach a GPU driver (NVML, perf counters, DXGI, PnP) are spread over different
+// ticks and kept slow, so opening the OSD never fires them all at once at an eGPU behind Thunderbolt / USB4.
 
 using System;
 using System.Collections.Generic;
@@ -28,6 +29,11 @@ namespace GpuToggle
         List<DxgiAdapter> adapters = new List<DxgiAdapter>();
         DateTime adaptersAt = DateTime.MinValue;
         Dictionary<string, IntPtr> nvml = new Dictionary<string, IntPtr>();
+        int nvmlGen = -1;
+        DateTime nvmlRetryAt = DateTime.MinValue;
+        List<GpuInfo> adaptersFor;
+        DateTime chainAt = DateTime.MinValue;
+        public volatile bool UseNvml = true;     // off: no NVIDIA driver calls at all (load / VRAM from Windows counters)
         string pcieFor;
         double pcieTheo, pcieMeasRx, pcieMeasTx;
         DateTime pcieAt = DateTime.MinValue;
@@ -41,7 +47,7 @@ namespace GpuToggle
         IntPtr gameWnd;
         uint gamePid, namePid;
         string appName = "";
-        GpuInfo autoGpu;
+        GpuInfo autoGpu, lastGpu;
         public const int PcieGraphPoints = 20;
         readonly float[] pcieRxHist = NewHist(), pcieTxHist = NewHist();
         readonly float[] gpuHist = NewHist(), vramHist = NewHist(), cpuHist = NewHist(), cpuMaxHist = NewHist(), ramHist = NewHist();
@@ -102,15 +108,20 @@ namespace GpuToggle
             return list.Count > 0 ? list[0] : null;
         }
 
-        IntPtr NvmlHandle(GpuInfo g)
+        // NVML handle of the GPU. Handles die when NVML is reset (a GPU was switched): look them up again
+        // then, and retry a GPU NVML did not find at most every 10 s.
+        IntPtr NvmlHandle(GpuInfo g, bool mayLookUp)
         {
-            if (g == null || !g.IsNvidia) return IntPtr.Zero;
+            if (!UseNvml || g == null || !g.IsNvidia) return IntPtr.Zero;
+            int gen = Nvml.Generation;
+            if (gen != nvmlGen) { nvml.Clear(); nvmlGen = gen; }
             IntPtr h;
-            if (!nvml.TryGetValue(g.InstanceId, out h))
-            {
-                try { h = Nvml.Find(g.VenId, g.DevId); } catch { h = IntPtr.Zero; }
-                nvml[g.InstanceId] = h;
-            }
+            if (nvml.TryGetValue(g.InstanceId, out h) && (h != IntPtr.Zero || DateTime.Now < nvmlRetryAt)) return h;
+            if (!mayLookUp) return IntPtr.Zero;
+            try { h = Nvml.Find(g.VenId, g.DevId); } catch { h = IntPtr.Zero; }
+            if (h == IntPtr.Zero) nvmlRetryAt = DateTime.Now.AddSeconds(10);
+            nvmlGen = Nvml.Generation;
+            nvml[g.InstanceId] = h;
             return h;
         }
 
@@ -121,17 +132,51 @@ namespace GpuToggle
             return null;
         }
 
+        // Tick plan (100 ms each, 10 per second). Snapshot on tick % 5 == 0; the driver calls land elsewhere:
+        //   % 5 == 2  NVML PCIe throughput (2 per second; each call blocks ~20 ms in the driver)
+        //   % 10 == 3 GPU engine perf counters      % 10 == 8 GPU memory perf counters
+        //   % 20 == 6 NVML handle lookup / retry    % 20 == 15 NVML link gen / width
+        //   % 20 == 12 CPU temperature (WMI / ACPI)
+        //   DXGI adapter list and PCIe chain: only when the GPU list changes, else once a minute.
         void Step(int tick)
         {
-            // PCIe counters cover only ~20 ms, so read them every 100 ms and average.
             GpuInfo gpu = CurrentGpu();
-            IntPtr h = NvmlHandle(gpu);
-            if (h != IntPtr.Zero)
+            IntPtr h = NvmlHandle(gpu, tick % 20 == 6);
+
+            if (tick % 5 == 2)
             {
                 double rx, tx;
-                if (Nvml.Throughput(h, out rx, out tx)) { sumRx += rx; sumTx += tx; nPcie++; }
+                if (h != IntPtr.Zero && Nvml.Throughput(h, out rx, out tx)) { sumRx += rx; sumTx += tx; nPcie++; }
+                return;
             }
-            if (tick % 5 != 0) return;
+            if (tick % 10 == 3)
+            {
+                try { luidLoad = PerfGpu.Load(ref enginePrev, out pidLoad); } catch { }
+                PickAutoGpu(gamePid);
+                return;
+            }
+            if (tick % 10 == 8) { try { vramUsed = PerfGpu.DedicatedUsage(); } catch { } return; }
+            if (tick % 20 == 12) { cpuTemp = HwSensors.Read(out cpuTempSrc, out lhmGpuTemp); return; }
+            if (tick % 20 == 15)
+            {
+                if (h != IntPtr.Zero)
+                {
+                    int gen, width;
+                    try { Nvml.Link(h, out gen, out width); pcieTheo = Math.Max(pcieTheo, PcieLink.LaneGBs(gen) * width * 1e9); } catch { }
+                }
+                return;
+            }
+            if (tick % 5 != 0)
+            {
+                var list = Gpus;
+                if (list != adaptersFor || (DateTime.Now - adaptersAt).TotalSeconds > 60)
+                {
+                    try { adapters = Dxgi.List(); } catch { }
+                    adaptersFor = list;
+                    adaptersAt = DateTime.Now;
+                }
+                return;
+            }
 
             var s = new OsdSnapshot();
             ForegroundGame(s);
@@ -139,24 +184,10 @@ namespace GpuToggle
             float ct, cm;
             if (CpuRam.Cpu(out ct, out cm)) { s.CpuLoad = ct; s.CpuMaxCore = cm; }
             CpuRam.Ram(out s.RamUsed, out s.RamTotal);
-            if (tick % 20 == 0) cpuTemp = HwSensors.Read(out cpuTempSrc, out lhmGpuTemp);
             s.CpuTemp = cpuTemp;
             s.CpuTempSource = cpuTempSrc;
 
-            if ((DateTime.Now - adaptersAt).TotalSeconds > 10)
-            {
-                try { adapters = Dxgi.List(); } catch { }
-                adaptersAt = DateTime.Now;
-            }
-            if (tick % 10 == 0)
-            {
-                try { luidLoad = PerfGpu.Load(ref enginePrev, out pidLoad); } catch { }
-                try { vramUsed = PerfGpu.DedicatedUsage(); } catch { }
-                PickAutoGpu(s.Pid);
-            }
-
-            var now = CurrentGpu();
-            if (now != gpu) { sumRx = sumTx = 0; nPcie = 0; gpu = now; h = NvmlHandle(gpu); ClearGpuHist(); }
+            if (gpu != lastGpu) { sumRx = sumTx = 0; nPcie = 0; lastGpu = gpu; ClearGpuHist(); }
             if (gpu != null)
             {
                 s.GpuName = gpu.Name;
@@ -174,13 +205,14 @@ namespace GpuToggle
                     {
                         Nvml.Basic(h, out load, out temp, out watts, out limit, out vu, out vt);
                         if (load >= 0) s.GpuLoad = load;
-                        s.GpuTemp = temp; s.GpuPower = watts; s.GpuPowerLimit = limit;
+                        if (temp > 0) s.GpuTemp = temp;
+                        s.GpuPower = watts; s.GpuPowerLimit = limit;
                         if (vt > 0) { s.VramUsed = vu; s.VramTotal = vt; }
                     }
                     catch { }
                 }
-                else if (gpu.VenId != PciVendor.Intel) s.GpuTemp = lhmGpuTemp;   // AMD: only if LibreHardwareMonitor runs
-                PcieRefs(gpu, h, tick, s);
+                else if (gpu.VenId != PciVendor.Intel) s.GpuTemp = lhmGpuTemp;   // AMD (or NVML off): only if LibreHardwareMonitor runs
+                PcieRefs(gpu, s);
             }
             if (nPcie > 0) { s.PcieRx = sumRx / nPcie; s.PcieTx = sumTx / nPcie; }
             s.PcieRxGraph = Push(pcieRxHist, s.PcieRx);
@@ -194,7 +226,7 @@ namespace GpuToggle
             nPcie = 0;
 
             s.Frames = FrameCounter.Running ? FrameCounter.Get(s.Pid) : null;
-            s.FpsError = FrameCounter.Error;
+            s.FpsError = OsdSettings.UseEtw ? FrameCounter.Error : "FPS is switched off (Measure with).";
             s.RefreshHz = RefreshHz(s.Hwnd);
             s.Verdict = judge.Judge(s);
             lock (snapLock) latest = s;
@@ -233,11 +265,14 @@ namespace GpuToggle
 
         // 100 % = what the bandwidth test measured, else the theoretical link (the faster of the link Windows
         // reports and the one NVML sees under load, because idle links drop to a lower PCIe gen).
-        void PcieRefs(GpuInfo g, IntPtr h, int tick, OsdSnapshot s)
+        // 100 % = what the bandwidth test measured, else the theoretical link (the faster of the link Windows
+        // reports and the one NVML sees under load, because idle links drop to a lower PCIe gen).
+        void PcieRefs(GpuInfo g, OsdSnapshot s)
         {
-            if (pcieFor != g.InstanceId || (DateTime.Now - pcieAt).TotalSeconds > 10)
+            bool newGpu = pcieFor != g.InstanceId;
+            if (newGpu || (DateTime.Now - pcieAt).TotalSeconds > 10)
             {
-                if (pcieFor != g.InstanceId) pcieTheo = 0;
+                if (newGpu) pcieTheo = 0;
                 pcieFor = g.InstanceId;
                 pcieAt = DateTime.Now;
                 pcieMeasRx = pcieMeasTx = 0;
@@ -246,15 +281,14 @@ namespace GpuToggle
                     BandwidthResult r;
                     if (BandwidthHistory.TryGetMeasured(g.InstanceId, out r))
                     { pcieMeasRx = r.UploadGBs * 1e9; pcieMeasTx = r.DownloadGBs * 1e9; }
-                    var chain = Pcie.Chain(g.InstanceId);
-                    if (chain.Count > 0 && chain[0] != null) pcieTheo = Math.Max(pcieTheo, chain[0].CurGBs * 1e9);
+                    if (newGpu || (DateTime.Now - chainAt).TotalSeconds > 60)
+                    {
+                        chainAt = DateTime.Now;
+                        var chain = Pcie.Chain(g.InstanceId);
+                        if (chain.Count > 0 && chain[0] != null) pcieTheo = Math.Max(pcieTheo, chain[0].CurGBs * 1e9);
+                    }
                 }
                 catch { }
-            }
-            if (h != IntPtr.Zero && tick % 10 == 0)
-            {
-                int gen, width;
-                try { Nvml.Link(h, out gen, out width); pcieTheo = Math.Max(pcieTheo, PcieLink.LaneGBs(gen) * width * 1e9); } catch { }
             }
             s.PcieMeasured = pcieMeasRx > 0;
             s.PcieRefRx = s.PcieMeasured ? pcieMeasRx : pcieTheo;

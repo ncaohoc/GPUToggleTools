@@ -39,6 +39,7 @@ namespace GpuToggle
         string lastApp = "";
 
         public bool Running { get { return running; } }
+        int nvmlGen;
 
         public bool Attach(GpuInfo g)
         {
@@ -54,6 +55,7 @@ namespace GpuToggle
                 return false;
             }
             try { handle = Nvml.Find(g.VenId, g.DevId); } catch { handle = IntPtr.Zero; }
+            nvmlGen = Nvml.Generation;
             if (handle == IntPtr.Zero) { Error = "NVML (nvml.dll from the NVIDIA driver) could not open this GPU."; return false; }
             double rx, tx;
             if (!Nvml.Throughput(handle, out rx, out tx)) { Error = "This GPU / driver does not report PCIe throughput through NVML."; handle = IntPtr.Zero; return false; }
@@ -142,6 +144,12 @@ namespace GpuToggle
                 var t0 = DateTime.Now;
                 double rx, tx;
                 bool ok;
+                if (nvmlGen != Nvml.Generation)
+                {
+                    // NVML was reset (a GPU was switched or the list changed): the old handle is gone.
+                    nvmlGen = Nvml.Generation;
+                    try { handle = Nvml.Find(Gpu.VenId, Gpu.DevId); } catch { handle = IntPtr.Zero; }
+                }
                 try { ok = Nvml.Throughput(handle, out rx, out tx); } catch { ok = false; rx = tx = 0; }
                 if (!ok) { Error = "Lost the GPU (was it disabled or unplugged?)."; running = false; break; }
                 if (linkTick-- <= 0)

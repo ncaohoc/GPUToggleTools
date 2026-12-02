@@ -1,5 +1,6 @@
 // OSD page: settings and a live preview of the in-game overlay, plus the Ctrl+Shift+O hotkey.
-// The sampler and the ETW frame counter only run while the OSD is shown or this page is open.
+// The sampler and the ETW frame counter only run while the OSD is shown or this page is open; the ETW
+// session stays up for a minute after that, so switching pages does not restart it each time.
 
 using System;
 using System.Collections.Generic;
@@ -20,7 +21,7 @@ namespace GpuToggle
         OsdSampler osdSampler = new OsdSampler();
         OsdOverlay osdOverlay;
         bool osdShown, osdComboSync;
-        System.Windows.Forms.Timer osdTimer;
+        System.Windows.Forms.Timer osdTimer, etwStopTimer;
         GlobalHotkey hotkey;
         bool closed;
 
@@ -38,6 +39,7 @@ namespace GpuToggle
         {
             closed = true;
             osdTimer.Stop();
+            etwStopTimer.Stop();
             osdSampler.Stop();
             FrameCounter.Stop();
             hotkey.Dispose();
@@ -55,6 +57,18 @@ namespace GpuToggle
             return l;
         }
 
+        CheckBox SourceBox(string text, bool on)
+        {
+            var cb = new CheckBox();
+            cb.Text = text;
+            cb.AutoSize = true;
+            cb.ForeColor = Theme.Text;
+            cb.BackColor = Theme.Surface;
+            cb.Checked = on;
+            cb.Margin = new Padding(0, Ui.S(4), Ui.S(14), Ui.S(6));
+            return cb;
+        }
+
         ComboBox OsdCombo(int width, params string[] items)
         {
             var c = new ComboBox();
@@ -69,6 +83,7 @@ namespace GpuToggle
         {
             OsdSettings.Load();
             osdSampler.GpuChoice = OsdSettings.Gpu;
+            osdSampler.UseNvml = OsdSettings.UseNvml;
 
             var bar = Theme.Toolbar();
             var lblGpu = OsdLabelCtl("GPU:");
@@ -156,6 +171,29 @@ namespace GpuToggle
                 bar3.Controls.Add(cb);
             }
 
+            // Both sources reach into the GPU driver. Switch one off to find out which one a crash comes from.
+            var bar4 = Theme.Toolbar();
+            var lblSrc = OsdLabelCtl("Measure with:");
+            lblSrc.Margin = new Padding(0, Ui.S(4), Ui.S(10), Ui.S(6));
+            bar4.Controls.Add(lblSrc);
+            var cbEtw = SourceBox("FPS (Windows ETW present events)", OsdSettings.UseEtw);
+            cbEtw.CheckedChanged += delegate
+            {
+                OsdSettings.UseEtw = cbEtw.Checked;
+                OsdSettings.Save();
+                if (!cbEtw.Checked) { etwStopTimer.Stop(); FrameCounter.Stop(); }
+                UpdateOsdRunning();
+            };
+            var cbNvml = SourceBox("NVIDIA sensors (NVML: PCIe traffic, temp, power)", OsdSettings.UseNvml);
+            cbNvml.CheckedChanged += delegate
+            {
+                OsdSettings.UseNvml = cbNvml.Checked;
+                OsdSettings.Save();
+                osdSampler.UseNvml = cbNvml.Checked;
+            };
+            bar4.Controls.Add(cbEtw);
+            bar4.Controls.Add(cbNvml);
+
             lblOsdInfo = new Label();
             lblOsdInfo.Dock = DockStyle.Top;
             lblOsdInfo.Height = Ui.S(24);
@@ -226,7 +264,8 @@ namespace GpuToggle
                 "V-Sync / refresh cap: FPS sits at the monitor refresh rate. Limited elsewhere: nothing is maxed (FPS limiter, engine, one thread hopping between cores)." + nl + nl +
                 "FPS comes from the present events Windows logs (ETW), nothing is injected into the game: DirectX 9 - 12, Vulkan / OpenGL through the kernel graphics events. " +
                 "The OSD measures the app in the foreground. It is a click-through topmost window, so it shows over windowed and borderless games; exclusive fullscreen can hide it (switch the game to borderless). " +
-                "PCIe traffic needs an NVIDIA GPU (NVML); run PCIe bandwidth... once so 100 % is the measured limit. CPU temperature: LibreHardwareMonitor if it is running, else the ACPI thermal zone.";
+                "PCIe traffic needs an NVIDIA GPU (NVML); run PCIe bandwidth... once so 100 % is the measured limit. CPU temperature: LibreHardwareMonitor if it is running, else the ACPI thermal zone." + nl + nl +
+                "FPS (ETW) and NVIDIA sensors (NVML) both ask the GPU driver for data. If the PC freezes or crashes while the OSD runs, switch one off under Measure with to find which one the driver does not like.";
             var helpSection = Theme.Section("How to read it", "Hotkey Ctrl+Shift+O shows / hides the OSD from inside the game", Theme.CardAround(helpBox));
 
             Controls.Add(helpSection);
@@ -235,6 +274,7 @@ namespace GpuToggle
             Controls.Add(gap);
             Controls.Add(cards);
             Controls.Add(lblOsdInfo);
+            Controls.Add(bar4);
             Controls.Add(bar3);
             Controls.Add(bar2);
             Controls.Add(bar);
@@ -242,6 +282,9 @@ namespace GpuToggle
             osdTimer = new System.Windows.Forms.Timer();
             osdTimer.Interval = 500;
             osdTimer.Tick += delegate { OsdTick(); };
+            etwStopTimer = new System.Windows.Forms.Timer();
+            etwStopTimer.Interval = 60000;
+            etwStopTimer.Tick += delegate { etwStopTimer.Stop(); if (!closed && !osdShown && !Visible) FrameCounter.Stop(); };
 
             hotkey = new GlobalHotkey(HotkeyId, GlobalHotkey.Ctrl | GlobalHotkey.Shift | GlobalHotkey.NoRepeat, Keys.O);
             hotkey.Pressed += ToggleOsd;
@@ -258,6 +301,7 @@ namespace GpuToggle
             var old = new System.Text.StringBuilder();
             foreach (var g in osdGpus) old.Append(g.InstanceId).Append('|');
             if (ids.ToString() == old.ToString() && cmbOsdGpu.Items.Count > 0) return;
+            Nvml.Reset();   // a GPU came or went: no NVML handle from before may be used again
 
             osdGpus = l;
             osdComboSync = true;
@@ -295,7 +339,8 @@ namespace GpuToggle
             bool need = osdShown || Visible;
             if (need)
             {
-                if (!FrameCounter.Running) FrameCounter.Start();
+                etwStopTimer.Stop();
+                if (OsdSettings.UseEtw && !FrameCounter.Running) FrameCounter.Start();
                 osdSampler.Start();
                 osdTimer.Start();
             }
@@ -303,7 +348,7 @@ namespace GpuToggle
             {
                 osdTimer.Stop();
                 osdSampler.Stop();
-                FrameCounter.Stop();
+                if (FrameCounter.Running) { etwStopTimer.Stop(); etwStopTimer.Start(); }
             }
         }
 

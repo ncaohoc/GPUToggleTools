@@ -71,9 +71,18 @@ namespace GpuToggle
             return p;
         }
 
+        static bool hooked;
+
         public static bool Start()
         {
             if (running) return true;
+            if (thread != null) Stop();     // the trace ended on its own (session killed): clean up first
+            if (!hooked)
+            {
+                // A session left running after the app exits keeps the providers on until someone stops it.
+                hooked = true;
+                AppDomain.CurrentDomain.ProcessExit += delegate { Stop(); };
+            }
             Error = null;
             IntPtr props = NewProps();
             try
@@ -94,9 +103,12 @@ namespace GpuToggle
             }
             finally { Marshal.FreeHGlobal(props); }
 
-            EnableTraceEx2(session, ref DxgiGuid, 1, 5, ulong.MaxValue, 0, 0, IntPtr.Zero);
-            EnableTraceEx2(session, ref D3d9Guid, 1, 5, ulong.MaxValue, 0, 0, IntPtr.Zero);
-            EnableTraceEx2(session, ref KrnlGuid, 1, 4, 0x8000001, 0, 0, IntPtr.Zero);   // Base | Present keywords
+            // Only the present events reach the session: the event-ID filter drops everything else inside
+            // the provider (DxgKrnl's Base keyword alone would stream every DMA packet / VSync / paging
+            // event of every GPU through kernel buffers).
+            Enable(DxgiGuid, 5, ulong.MaxValue, 42, 55);                       // Present_Start, PresentMultiplaneOverlay_Start
+            Enable(D3d9Guid, 5, ulong.MaxValue, 1);                            // Present_Start
+            Enable(KrnlGuid, 4, 0x8000001, 166, 168, 252, 171, 215, 184);      // Base | Present keywords, see OnEvent
 
             // EVENT_TRACE_LOGFILEW (448 bytes on x64)
             logfile = Marshal.AllocHGlobal(448);
@@ -129,12 +141,15 @@ namespace GpuToggle
         public static void Stop()
         {
             if (thread == null) return;
+            Disable();
             StopSession();
             try { CloseTrace(trace); } catch { }
-            thread.Join(3000);
+            bool ended = thread.Join(3000);
             thread = null;
             running = false;
-            FreeLogfile();
+            // ProcessTrace still running means ETW may still use the logfile block: leak it rather than free it.
+            if (ended) FreeLogfile();
+            else { logfile = IntPtr.Zero; loggerName = IntPtr.Zero; }
             lock (Lock) byPid.Clear();
         }
 
@@ -143,6 +158,47 @@ namespace GpuToggle
             IntPtr props = NewProps();
             try { ControlTraceW(session, null, props, 1); } catch { }   // EVENT_TRACE_CONTROL_STOP
             finally { Marshal.FreeHGlobal(props); }
+        }
+
+        // Turns the providers off before the session stops, so they stop logging at once.
+        static void Disable()
+        {
+            try
+            {
+                EnableTraceEx2(session, ref DxgiGuid, 0, 0, 0, 0, 0, IntPtr.Zero);   // EVENT_CONTROL_CODE_DISABLE_PROVIDER
+                EnableTraceEx2(session, ref D3d9Guid, 0, 0, 0, 0, 0, IntPtr.Zero);
+                EnableTraceEx2(session, ref KrnlGuid, 0, 0, 0, 0, 0, IntPtr.Zero);
+            }
+            catch { }
+        }
+
+        // EnableTraceEx2 with an EVENT_FILTER_TYPE_EVENT_ID filter (x64 layouts):
+        //   ENABLE_TRACE_PARAMETERS (48 bytes): Version @0, EnableProperty @4, ControlFlags @8, SourceId @12,
+        //     EnableFilterDesc @32, FilterDescCount @40
+        //   EVENT_FILTER_DESCRIPTOR (16 bytes): Ptr @0, Size @8, Type @12
+        //   EVENT_FILTER_EVENT_ID: FilterIn @0, Reserved @1, Count @2 (ushort), Events[] @4 (ushort each)
+        static void Enable(Guid provider, byte level, ulong anyKeyword, params ushort[] ids)
+        {
+            int idsSize = 4 + 2 * ids.Length;
+            IntPtr mem = Marshal.AllocHGlobal(48 + 16 + idsSize);
+            try
+            {
+                for (int i = 0; i < 48 + 16 + idsSize; i++) Marshal.WriteByte(mem, i, 0);
+                IntPtr desc = mem + 48, filter = mem + 64;
+                Marshal.WriteByte(filter, 0, 1);                        // FilterIn = TRUE
+                Marshal.WriteInt16(filter, 2, (short)ids.Length);
+                for (int i = 0; i < ids.Length; i++) Marshal.WriteInt16(filter, 4 + 2 * i, (short)ids[i]);
+                Marshal.WriteInt64(desc, 0, filter.ToInt64());
+                Marshal.WriteInt32(desc, 8, idsSize);
+                Marshal.WriteInt32(desc, 12, unchecked((int)0x80000200));   // EVENT_FILTER_TYPE_EVENT_ID
+                Marshal.WriteInt32(mem, 0, 2);                          // ENABLE_TRACE_PARAMETERS_VERSION_2
+                Marshal.WriteIntPtr(mem, 32, desc);
+                Marshal.WriteInt32(mem, 40, 1);
+                int r = EnableTraceEx2(session, ref provider, 1, level, anyKeyword, 0, 0, mem);
+                // Without the filter the events still arrive (OnEvent drops the rest); only if the filter is refused.
+                if (r != 0) EnableTraceEx2(session, ref provider, 1, level, anyKeyword, 0, 0, IntPtr.Zero);
+            }
+            finally { Marshal.FreeHGlobal(mem); }
         }
 
         static void FreeLogfile()

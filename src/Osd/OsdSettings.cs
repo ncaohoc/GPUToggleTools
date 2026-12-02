@@ -11,6 +11,8 @@ namespace GpuToggle
         public static int Corner = 0, TextSize = 1, Alpha = 70, Items = 127;
         public static int Graphs = ItemFps | ItemPcie;   // which rows also draw a small graph (same bits as Items)
         public static string Gpu = "auto";
+        // Data sources that talk to the GPU driver; each can be switched off if it upsets the driver.
+        public static bool UseEtw = true, UseNvml = true;
 
         public static void Load()
         {
@@ -26,6 +28,8 @@ namespace GpuToggle
                     Graphs = Clamp(k.GetValue("OsdGraphs"), 0, 63, Graphs);
                     string g = k.GetValue("OsdGpu") as string;
                     if (!string.IsNullOrEmpty(g)) Gpu = g;
+                    UseEtw = Clamp(k.GetValue("OsdUseEtw"), 0, 1, 1) == 1;
+                    UseNvml = Clamp(k.GetValue("OsdUseNvml"), 0, 1, 1) == 1;
                 }
             }
             catch { }
@@ -48,6 +52,8 @@ namespace GpuToggle
                     k.SetValue("OsdItems", Items, RegistryValueKind.DWord);
                     k.SetValue("OsdGraphs", Graphs, RegistryValueKind.DWord);
                     k.SetValue("OsdGpu", Gpu, RegistryValueKind.String);
+                    k.SetValue("OsdUseEtw", UseEtw ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("OsdUseNvml", UseNvml ? 1 : 0, RegistryValueKind.DWord);
                 }
             }
             catch { }

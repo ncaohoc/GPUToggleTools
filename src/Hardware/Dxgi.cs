@@ -69,18 +69,21 @@ namespace GpuToggle
                 {
                     IDXGIAdapter1 a;
                     if (f.EnumAdapters1(i, out a) != 0 || a == null) break;
-                    DXGI_ADAPTER_DESC1 d;
-                    if (a.GetDesc1(out d) == 0)
+                    try
                     {
-                        var x = new DxgiAdapter();
-                        x.Ven = d.VendorId;
-                        x.Dev = d.DeviceId;
-                        x.Luid = string.Format(Txt.Inv, "luid_0x{0:x8}_0x{1:x8}", (uint)d.LuidHigh, d.LuidLow);
-                        x.DedicatedTotal = d.DedicatedVideoMemory.ToUInt64();
-                        x.Name = d.Description;
-                        list.Add(x);
+                        DXGI_ADAPTER_DESC1 d;
+                        if (a.GetDesc1(out d) == 0)
+                        {
+                            var x = new DxgiAdapter();
+                            x.Ven = d.VendorId;
+                            x.Dev = d.DeviceId;
+                            x.Luid = string.Format(Txt.Inv, "luid_0x{0:x8}_0x{1:x8}", (uint)d.LuidHigh, d.LuidLow);
+                            x.DedicatedTotal = d.DedicatedVideoMemory.ToUInt64();
+                            x.Name = d.Description;
+                            list.Add(x);
+                        }
                     }
-                    Marshal.ReleaseComObject(a);
+                    finally { Marshal.ReleaseComObject(a); }
                 }
             }
             finally { Marshal.ReleaseComObject(f); }

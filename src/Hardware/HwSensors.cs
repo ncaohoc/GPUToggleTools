@@ -24,8 +24,10 @@ namespace GpuToggle
                     float cpu = -1, cpuAny = -1;
                     int rank = int.MaxValue;
                     using (var s = new ManagementObjectSearcher(Namespaces[n], "SELECT Name, Value, Parent FROM Sensor WHERE SensorType='Temperature'"))
+                    using (var results = s.Get())
                     {
-                        foreach (ManagementObject mo in s.Get())
+                        foreach (ManagementObject mo in results)
+                        using (mo)
                         {
                             string name = Convert.ToString(mo["Name"]), parent = Convert.ToString(mo["Parent"]).ToLowerInvariant();
                             float v = Convert.ToSingle(mo["Value"]);
@@ -41,6 +43,7 @@ namespace GpuToggle
                     }
                     if (cpu < 0) cpu = cpuAny;
                     if (cpu > 0) { source = n == 0 ? "LibreHardwareMonitor" : "OpenHardwareMonitor"; return cpu; }
+                    retry[n] = DateTime.Now.AddSeconds(30);   // namespace left behind but no CPU sensor: do not ask every 2 s
                 }
                 catch { retry[n] = DateTime.Now.AddSeconds(30); }   // namespace missing = the tool is not running
             }

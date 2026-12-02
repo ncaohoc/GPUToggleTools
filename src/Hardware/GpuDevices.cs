@@ -61,6 +61,7 @@ namespace GpuToggle
         // Uses pnputil (Windows 10 2004+). Returns true on success.
         public static bool SetEnabled(GpuInfo g, bool enable, out string output)
         {
+            Nvml.Reset();   // no NVML session may hold a handle to a GPU that is being switched
             var psi = new ProcessStartInfo("pnputil.exe",
                 (enable ? "/enable-device" : "/disable-device") + " " + Txt.Q + g.InstanceId + Txt.Q);
             psi.UseShellExecute = false;
